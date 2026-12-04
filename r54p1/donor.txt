@@ -1,0 +1,12 @@
+# Mali r54p1-12eac0 userspace driver, from Samsung Galaxy A17 (SM-A175F) firmware
+#   A175FXXS7CZI4 (XID), vendor fingerprint
+#   samsung/a17xx/a17:16/BP2A.250605.031.A3/A175FXXS7CZI4:user/release-keys
+# The 64-bit libGLES_mali.so is the same binary as in A175FXXS5CZF1.
+#
+# path in the donor vendor | sha256 as extracted | sha256 after patch_needed.py | dropped NEEDED
+lib64/egl/mt6789/libGLES_mali.so 0a68d23d7afc8acb7f284d0b139291eb357ecf1abe41276793f0a255739b5d27 1f0842ae995eeee0457ea8ebecaa0e5a18a53f13fb3f88e5f1fbab51d2dc90d1 android.hardware.graphics.allocator-V2-ndk.so,vendor.mediatek.hardware.graphics-V1-ndk.so
+lib64/libgpud.so c00ab3f0d920cc5dfb22fed7c943a957b08f2a7ea32f5c40b4801e8de2b56def 6d0ce6170a64da825f584f91543df0ef30836e2ddf1de9d9ae19473b19ed3a8e android.hardware.graphics.allocator-V2-ndk.so,android.hardware.graphics.common-V6-ndk.so
+lib64/mt6789/libmtk_mali_user.so d2f3dbde5d362c5004c210f962b1537d932d44eb2cc611b9f158481d8c95eb82 d2f3dbde5d362c5004c210f962b1537d932d44eb2cc611b9f158481d8c95eb82 -
+lib/egl/mt6789/libGLES_mali.so f6418c06cae5fd58fe8317a9b14399de2f6cc620bfc2ec35b4656493667f9da9 fb9e83c1f916af36d104329e628dd0b8d33639a7066cbd032e62f5b9569a7210 android.hardware.graphics.allocator-V2-ndk.so,vendor.mediatek.hardware.graphics-V1-ndk.so
+lib/libgpud.so 3fdd348bccab54528cb9d684004767fdc5a7e5ce95cbebd830a4b08213e47439 512a297ddefc96ce4f56e48f9d6bb1d8e48af194ac0204a8ea8202f925885a65 android.hardware.graphics.allocator-V2-ndk.so,android.hardware.graphics.common-V6-ndk.so
+lib/mt6789/libmtk_mali_user.so c463259524cb1e68d6fa9aed4338c5d6974d532abfdfa77bc566a823c7a45ade c463259524cb1e68d6fa9aed4338c5d6974d532abfdfa77bc566a823c7a45ade -
