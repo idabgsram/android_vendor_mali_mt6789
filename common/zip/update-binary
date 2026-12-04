@@ -1,0 +1,339 @@
+#!/sbin/sh
+# Mali userspace driver installer for TWRP (recovery runs: update-binary <api> <outfd> <zip>).
+#
+# Works on the slot recovery is running on (_a or _b): vendor, vendor_dlkm and vbmeta of that
+# slot, and the /data recovery mounted for it. The zip carries:
+#   mali.conf      MODE (install|uninstall), VERSION, KBASE (required mali_kbase version string),
+#                  GROW_MB (how much to grow vendor when it is too full), DEVICE_PROP/DEVICE_RE
+#   mali/lib*/...  the files to install (install zips only)
+#   SHA256SUMS     of everything under mali/
+# Nothing is written until every check passed. Originals go to /vendor/etc/mali_backup/ so the
+# uninstall zip can put them back.
+#
+# Dynamic partitions: vendor<slot> lives in the "super" partition (or in "super<slot>" on phones
+# with one super per slot). TWRP maps it read-only, so for writing this script:
+#   A) vendor has one extent and the space after it is free: changes that extent's size in the
+#      LP metadata itself (all metadata slots that list it, sha256 checksums recomputed) and
+#      writes the filesystem through a loop device on super at the extent's offset;
+#   B) otherwise (shared super only): lptools resize, then lptools unmap + map for a writable
+#      device-mapper node.
+# The shell is mksh with 32-bit arithmetic: byte offsets above 2 GiB are computed with awk.
+OUTFD=$2
+ZIP=$3
+D=/tmp/mali_zip
+MNT=/tmp/mali_vendor
+DLKM=/tmp/mali_vendor_dlkm
+LABEL=u:object_r:same_process_hal_file:s0
+REPLACED="lib64/egl/mt6789/libGLES_mali.so lib64/libgpud.so lib/egl/mt6789/libGLES_mali.so lib/libgpud.so"
+ADDED="lib64/libmtk_mali_user.so lib64/libmali_vendor.so lib/libmtk_mali_user.so lib/libmali_vendor.so"
+FILES="$REPLACED $ADDED"
+BK=etc/mali_backup
+LOOP=
+HEAD_WRITTEN=0
+
+ui_print() { echo "ui_print $*" >> /proc/self/fd/$OUTFD; echo "ui_print" >> /proc/self/fd/$OUTFD; echo "mali: $*"; }
+progress() { echo "set_progress $1" >> /proc/self/fd/$OUTFD; }
+cleanup() {
+	umount $MNT 2>/dev/null; umount $DLKM 2>/dev/null
+	[ -n "$LOOP" ] && losetup -d $LOOP 2>/dev/null
+	rmdir $MNT $DLKM 2>/dev/null; rm -rf $D
+}
+abort() { ui_print "!! $*"; ui_print "!! Stopped."; cleanup; exit 1; }
+mul() { awk "BEGIN { printf \"%.0f\", $1 * $2 }"; }       # big products, exact below 2^53
+le() { awk "BEGIN { exit !($1 <= $2) }"; }                 # big comparisons
+
+# ---- LP metadata (liblp format) ----
+u32() { od -An -tu4 -j $2 -N4 "$1" | tr -d ' \n'; }
+u64() { od -An -tu8 -j $2 -N8 "$1" | tr -d ' \n'; }
+str36() { dd if="$1" bs=1 skip=$2 count=36 2>/dev/null | tr -d '\000'; }
+hexw() { printf "$(echo $3 | sed 's/../\\x&/g')" | dd of="$1" bs=1 seek=$2 conv=notrunc 2>/dev/null; }
+le64w() {   # value must be below 2^31
+	s=; for i in 0 1 2 3; do s="$s\\x$(printf %02x $(( ($3 >> (8 * i)) & 255 )))"; done
+	printf "$s\\x00\\x00\\x00\\x00" | dd of="$1" bs=1 seek=$2 conv=notrunc 2>/dev/null
+}
+sha() { dd if="$1" bs=1 skip=$2 count=$3 2>/dev/null | sha256sum | cut -d' ' -f1; }
+hexr() { od -An -tx1 -j $2 -N32 "$1" | tr -d ' \n'; }
+
+# lp_scan HEADFILE PART: checks every metadata slot and writes $D/lp.txt:
+#   E slot start nsec        every extent
+#   P slot group nsec        every partition (total size)
+#   G slot group max         every group
+#   V slot fe ne hs ts eo es group start nsec   the partition PART (start/nsec of its 1st extent)
+lp_scan() {
+	H=$1; : > $D/lp.txt
+	for s in $(seq 0 $((NS - 1))); do
+		h=$((12288 + s * MD))
+		[ "$(u32 $H $h)" = 1095520304 ] || return 1
+		hs=$(u32 $H $((h + 8))); ts=$(u32 $H $((h + 44))); t=$((h + hs))
+		# checksums
+		dd if=$H of=$D/hdr.bin bs=1 skip=$h count=$hs 2>/dev/null
+		dd if=/dev/zero of=$D/hdr.bin bs=1 seek=12 count=32 conv=notrunc 2>/dev/null
+		[ "$(sha256sum < $D/hdr.bin | cut -d' ' -f1)" = "$(hexr $H $((h + 12)))" ] || return 1
+		[ "$(sha $H $t $ts)" = "$(hexr $H $((h + 48)))" ] || return 1
+		po=$(u32 $H $((h + 80))); pn=$(u32 $H $((h + 84))); ps=$(u32 $H $((h + 88)))
+		eo=$(u32 $H $((h + 92))); en=$(u32 $H $((h + 96))); es=$(u32 $H $((h + 100)))
+		go=$(u32 $H $((h + 104))); gn=$(u32 $H $((h + 108))); gs=$(u32 $H $((h + 112)))
+		j=0; while [ $j -lt $en ]; do
+			e=$((t + eo + j * es)); echo "E $s $(u64 $H $((e + 12))) $(u64 $H $e)" >> $D/lp.txt; j=$((j + 1))
+		done
+		j=0; while [ $j -lt $gn ]; do
+			echo "G $s $j $(u64 $H $((t + go + j * gs + 40)))" >> $D/lp.txt; j=$((j + 1))
+		done
+		i=0; while [ $i -lt $pn ]; do
+			b=$((t + po + i * ps)); n=$(str36 $H $b)
+			fe=$(u32 $H $((b + 40))); ne=$(u32 $H $((b + 44))); gi=$(u32 $H $((b + 48)))
+			tot=0; k=0; while [ $k -lt $ne ]; do
+				tot=$(awk "BEGIN { printf \"%.0f\", $tot + $(u64 $H $((t + eo + (fe + k) * es))) }"); k=$((k + 1))
+			done
+			echo "P $s $gi $tot" >> $D/lp.txt
+			if [ "$n" = "$2" ]; then
+				e=$((t + eo + fe * es)); st=0; ns=0
+				if [ $ne -ge 1 ]; then
+					[ "$(u32 $H $((e + 8)))" = 0 ] && [ "$(u32 $H $((e + 20)))" = 0 ] || return 1
+					st=$(u64 $H $((e + 12))); ns=$(u64 $H $e)
+				fi
+				echo "V $s $fe $ne $hs $ts $eo $es $gi $st $ns" >> $D/lp.txt
+			fi
+			i=$((i + 1))
+		done
+		# primary and backup copy must be identical
+		dd if=$H bs=4096 skip=$((h / 4096)) count=$((MD / 4096)) 2>/dev/null | sha256sum > $D/p.sum
+		dd if=$H bs=4096 skip=$(((h + NS * MD) / 4096)) count=$((MD / 4096)) 2>/dev/null | sha256sum > $D/b.sum
+		cmp -s $D/p.sum $D/b.sum || return 1
+	done
+	return 0
+}
+
+mkdir -p $D $MNT $DLKM
+unzip -o -q "$ZIP" mali.conf SHA256SUMS -d $D || abort "Broken zip (no mali.conf)."
+. $D/mali.conf
+
+SLOT=$(getprop ro.boot.slot_suffix)
+case "$SLOT" in _a|_b) ;; *) abort "Recovery does not report a slot (ro.boot.slot_suffix='$SLOT')." ;; esac
+S=$(echo $SLOT | tr -d _ | tr ab AB)
+ui_print " "
+ui_print "Mali $VERSION GPU driver - $MODE"
+ui_print "Target: slot $S (the slot recovery runs on)"
+ui_print " "
+
+# ---- checks (read-only) ----
+[ "$(getprop ro.board.platform)" = mt6789 ] || abort "This is for MT6789 phones; this one is '$(getprop ro.board.platform)'."
+if [ -n "$DEVICE_PROP" ]; then
+	getprop "$DEVICE_PROP" | grep -qE "$DEVICE_RE" || abort "Wrong device: $DEVICE_PROP='$(getprop $DEVICE_PROP)'."
+fi
+
+VDEV=/dev/block/mapper/vendor$SLOT
+[ -e $VDEV ] || lptools map vendor$SLOT >/dev/null 2>&1
+[ -e $VDEV ] || abort "vendor$SLOT is not mapped."
+grep -q " /vendor " /proc/mounts && umount /vendor
+grep -q "^$(readlink -f $VDEV) " /proc/mounts && abort "vendor$SLOT is mounted; unmount it in TWRP (Mount) first."
+mount -t ext4 -o ro $VDEV $MNT || abort "Cannot mount vendor$SLOT."
+grep -q '^ro.board.platform=mt6789' $MNT/build.prop || abort "vendor$SLOT is not an MT6789 vendor."
+grep -q '^ro.vndk.version=31' $MNT/build.prop || abort "vendor$SLOT is not an Android 12 (VNDK 31) vendor."
+INSTALLED=0; [ -f $MNT/$BK/installed ] && INSTALLED=1
+ui_print "vendor$SLOT: $(grep -m1 '^ro.vendor.build.fingerprint=' $MNT/build.prop | cut -d= -f2)"
+[ $INSTALLED = 1 ] && ui_print "Installed now: Mali $(cat $MNT/$BK/installed)"
+
+if [ "$MODE" = install ]; then
+	# the kernel half must be the same version, or the GPU stops working
+	KDEV=/dev/block/mapper/vendor_dlkm$SLOT
+	[ -e $KDEV ] || lptools map vendor_dlkm$SLOT >/dev/null 2>&1
+	found=
+	if mount -t ext4 -o ro $KDEV $DLKM 2>/dev/null || mount -t erofs -o ro $KDEV $DLKM 2>/dev/null; then
+		for k in $(find $DLKM -name 'mali_kbase*.ko'); do grep -q "$KBASE" "$k" && found=$k; done
+		umount $DLKM
+	fi
+	[ -n "$found" ] || abort "The slot $S kernel's mali_kbase is not $KBASE. Flash a kernel with Mali $VERSION first."
+	ui_print "Kernel mali_kbase: $KBASE"
+else
+	[ $INSTALLED = 1 ] || abort "Mali from this package is not installed on slot $S."
+	for f in $REPLACED; do [ -f $MNT/$BK/$f ] || abort "Backup of $f is missing in /vendor/$BK."; done
+fi
+# vendor must not be verified, or the changed partition will not boot
+VB=/dev/block/by-name/vbmeta$SLOT
+[ "$(dd if=$VB bs=4 count=1 2>/dev/null)" = AVB0 ] || abort "vbmeta$SLOT is not an AVB image."
+f=$(dd if=$VB bs=1 skip=123 count=1 2>/dev/null | od -An -tu1 | tr -d ' ')
+[ $((f & 1)) -eq 1 ] || abort "dm-verity is on for slot $S. Flash vbmeta with --disable-verity --disable-verification first."
+
+# space: new files, plus the backup of the originals on the first install
+GROW=0
+if [ "$MODE" = install ]; then
+	unzip -o -q "$ZIP" 'mali/*' -d $D || abort "Cannot unpack the driver files."
+	(cd $D && sha256sum -c SHA256SUMS >/dev/null 2>&1) || abort "Driver files in the zip are damaged (sha256)."
+	need=8388608
+	for f in $FILES; do
+		need=$((need + $(stat -c %s $D/mali/$f)))
+		[ -f $MNT/$f ] && need=$((need - $(stat -c %s $MNT/$f)))
+	done
+	if [ $INSTALLED = 0 ]; then
+		for f in $REPLACED; do need=$((need + $(stat -c %s $MNT/$f))); done
+	fi
+	free=$(df -k $MNT | tail -1 | awk '{ print $4 }')     # KiB
+	need=$((need / 1024))
+	if [ $free -lt $need ]; then
+		GROW=$((GROW_MB * 2048))                          # sectors
+		[ $GROW -lt $(((need - free) * 2)) ] && GROW=$(( ((need - free) * 2 + 32767) / 32768 * 32768 ))
+		ui_print "vendor$SLOT: $((free >> 10)) MB free, $((need >> 10)) MB needed: growing it by $((GROW >> 11)) MB"
+	fi
+fi
+umount $MNT
+e2fsck -fn $VDEV >/dev/null 2>&1 || abort "e2fsck reports problems on vendor$SLOT; not touching it."
+
+# ---- how to write vendor ----
+if [ -e /dev/block/by-name/super$SLOT ]; then SUPER=/dev/block/by-name/super$SLOT; SEP=1
+else SUPER=/dev/block/by-name/super; SEP=0; fi
+[ "$(u32 $SUPER 4096)" = 1634485351 ] || abort "$SUPER has no LP metadata."
+MD=$(u32 $SUPER 4136); NS=$(u32 $SUPER 4140)
+HB=$(( (12288 + 2 * NS * MD) / 4096 ))                   # head size in 4 KiB blocks
+dd if=$SUPER of=$D/head.orig bs=4096 count=$HB 2>/dev/null || abort "Cannot read $SUPER."
+cp $D/head.orig $D/head.new
+lp_scan $D/head.orig vendor$SLOT || abort "LP metadata on $SUPER is not in the expected format."
+set -- $(grep '^V ' $D/lp.txt | head -1)
+[ -n "$1" ] || abort "vendor$SLOT is not in the LP metadata of $SUPER."
+VNE=$4 VG=$9 VST=${10} VNS=${11}
+[ $VNS -eq "$(blockdev --getsize64 $VDEV | awk '{ printf "%.0f", $1 / 512 }')" ] || [ $VNE -ne 1 ] ||
+	abort "vendor$SLOT size in TWRP differs from the LP metadata."
+# path A: one extent, same extent in every slot that lists it, free space after it
+PATH_A=0
+if [ $VNE = 1 ] && [ $(grep '^V ' $D/lp.txt | awk '{ print $4, $10, $11 }' | sort -u | wc -l) = 1 ]; then
+	NEWNS=$((VNS + GROW))
+	next=$(awk -v s=$VST '$1 == "E" && $3 > s { print $3 }' $D/lp.txt | sort -n | head -1)
+	[ -n "$next" ] || next=$(blockdev --getsize64 $SUPER | awk '{ printf "%.0f", $1 / 512 }')
+	ok=1
+	le "$VST + $NEWNS" $next || ok=0
+	# the group limit, in every slot that lists vendor
+	for s in $(grep '^V ' $D/lp.txt | awk '{ print $2 }'); do
+		max=$(awk -v s=$s -v g=$VG '$1 == "G" && $2 == s && $3 == g { print $4 }' $D/lp.txt)
+		used=$(awk -v s=$s -v g=$VG '$1 == "P" && $2 == s && $3 == g { t += $4 } END { printf "%.0f", t }' $D/lp.txt)
+		[ "$max" = 0 ] || le "($used + $GROW) * 512" $max || ok=0
+	done
+	PATH_A=$ok
+fi
+if [ $PATH_A = 0 ]; then
+	[ $SEP = 0 ] || abort "vendor$SLOT in $SUPER cannot grow in place, and lptools does not handle super$SLOT."
+	which lptools >/dev/null || abort "No lptools in this recovery."
+	if [ $GROW -gt 0 ]; then
+		gfree=$(lptools free 2>/dev/null | sed -n 's/^Free space: //p')
+		[ -n "$gfree" ] && le "$GROW * 512" $gfree || abort "Not enough free space in super for vendor$SLOT."
+	fi
+fi
+progress 0.2
+
+# ---- write ----
+if [ $PATH_A = 1 ]; then
+	if [ $GROW -gt 0 ]; then
+		[ $NEWNS -lt 2147483647 ] || abort "vendor size out of range."
+		for s in $(grep '^V ' $D/lp.txt | awk '{ print $2 }'); do
+			set -- $(grep "^V $s " $D/lp.txt)
+			fe=$3 hs=$5 ts=$6 eo=$7 es=$8
+			h=$((12288 + s * MD))
+			dd if=$D/head.new of=$D/md.bin bs=4096 skip=$((h / 4096)) count=$((MD / 4096)) 2>/dev/null
+			le64w $D/md.bin $((hs + eo + fe * es)) $NEWNS
+			hexw $D/md.bin 48 $(sha $D/md.bin $hs $ts)
+			dd if=/dev/zero of=$D/md.bin bs=1 seek=12 count=32 conv=notrunc 2>/dev/null
+			hexw $D/md.bin 12 $(sha $D/md.bin 0 $hs)
+			dd if=$D/md.bin of=$D/head.new bs=4096 seek=$((h / 4096)) conv=notrunc 2>/dev/null
+			dd if=$D/md.bin of=$D/head.new bs=4096 seek=$(((h + NS * MD) / 4096)) conv=notrunc 2>/dev/null
+		done
+		cp $D/lp.txt $D/lp.orig
+		lp_scan $D/head.new vendor$SLOT || abort "Internal error: new LP metadata does not check out."
+		[ "$(grep '^V ' $D/lp.txt | awk '{ print $11 }' | sort -u)" = $NEWNS ] || abort "Internal error: new vendor size."
+		[ "$(grep -v '^V ' $D/lp.txt | grep -v '^P ' | sha256sum)" = "$(grep -v '^V ' $D/lp.orig | grep -v '^P ' | sed "s/^E \\([0-9]*\\) $VST $VNS\$/E \\1 $VST $NEWNS/" | sha256sum)" ] ||
+			abort "Internal error: LP metadata changed more than vendor$SLOT."
+		cp $D/head.orig /tmp/mali_lp_head.orig
+		dd if=$D/head.new of=$SUPER bs=4096 conv=notrunc,fsync 2>/dev/null; HEAD_WRITTEN=1
+		dd if=$SUPER of=$D/head.rb bs=4096 count=$HB 2>/dev/null
+		if ! cmp -s $D/head.new $D/head.rb; then
+			dd if=$D/head.orig of=$SUPER bs=4096 conv=notrunc,fsync 2>/dev/null
+			abort "LP metadata readback mismatch; the old metadata was written back."
+		fi
+		ui_print "vendor$SLOT: LP metadata updated ($((VNS >> 11)) -> $((NEWNS >> 11)) MB)"
+		VNS=$NEWNS
+	fi
+	LOOP=$(losetup -f -s -o $(mul $VST 512) -S $(mul $VNS 512) $SUPER) || abort "losetup failed."
+	V=$LOOP
+else
+	if [ $GROW -gt 0 ]; then
+		cur=$(blockdev --getsize64 $VDEV)
+		lptools resize vendor$SLOT $(awk "BEGIN { printf \"%.0f\", $cur + $GROW * 512 }") >/dev/null 2>&1 ||
+			abort "lptools could not resize vendor$SLOT."
+		ui_print "vendor$SLOT resized by $((GROW >> 11)) MB"
+	fi
+	lptools unmap vendor$SLOT >/dev/null 2>&1
+	lptools map vendor$SLOT >/dev/null 2>&1 || abort "lptools could not map vendor$SLOT again."
+	V=$VDEV
+fi
+[ "$(blockdev --getro $V)" = 0 ] || abort "vendor$SLOT is still read-only ($V)."
+if [ $GROW -gt 0 ]; then
+	e2fsck -fy $V >/dev/null 2>&1; [ $? -le 1 ] || abort "e2fsck failed on vendor$SLOT."
+	resize2fs $V >/dev/null 2>&1 || abort "resize2fs failed on vendor$SLOT."
+fi
+progress 0.4
+
+mount -t ext4 -o rw $V $MNT || abort "Cannot mount vendor$SLOT read-write."
+if [ "$MODE" = install ]; then
+	if [ $INSTALLED = 0 ]; then
+		ui_print "Backing up the original driver to /vendor/$BK"
+		for f in $REPLACED; do
+			mkdir -p $MNT/$BK/$(dirname $f)
+			cp -p $MNT/$f $MNT/$BK/$f || abort "Backup of $f failed."
+		done
+		chcon -R u:object_r:vendor_file:s0 $MNT/$BK
+	fi
+	ui_print "Installing Mali $VERSION"
+	for f in $FILES; do
+		rm -f $MNT/$f
+		cp $D/mali/$f $MNT/$f || abort "Copy of $f failed (vendor$SLOT may be half-updated: flash the uninstall zip)."
+		chown 0:0 $MNT/$f; chmod 0644 $MNT/$f; chcon $LABEL $MNT/$f
+	done
+	echo "$VERSION $(date +%Y-%m-%d)" > $MNT/$BK/installed
+	chcon u:object_r:vendor_file:s0 $MNT/$BK/installed
+	sync
+	bad=
+	for f in $FILES; do
+		[ "$(sha256sum < $MNT/$f)" = "$(sha256sum < $D/mali/$f)" ] || bad="$bad $f"
+		ls -Z $MNT/$f | grep -q same_process_hal_file || bad="$bad $f(label)"
+	done
+	[ -z "$bad" ] || abort "Readback mismatch:$bad"
+else
+	ui_print "Restoring the original driver"
+	for f in $REPLACED; do
+		cp -p $MNT/$BK/$f $MNT/$f || abort "Restore of $f failed."
+		chown 0:0 $MNT/$f; chmod 0644 $MNT/$f; chcon $LABEL $MNT/$f
+	done
+	for f in $ADDED; do rm -f $MNT/$f; done
+	rm -rf $MNT/$BK
+	sync
+fi
+umount $MNT || abort "Cannot unmount vendor$SLOT."
+sync
+if [ $PATH_A = 1 ]; then
+	# toybox umount also detaches the loop device: attach a read-only one for the check
+	losetup -d $LOOP 2>/dev/null
+	LOOP=$(losetup -f -s -r -o $(mul $VST 512) -S $(mul $VNS 512) $SUPER) || abort "losetup failed."
+	V=$LOOP
+fi
+if ! e2fsck -fn $V > $D/fsck.txt 2>&1; then
+	ui_print "Warning: e2fsck reports issues on vendor$SLOT:"
+	tail -5 $D/fsck.txt | while read -r l; do ui_print "  $l"; done
+fi
+progress 0.8
+
+# shader caches made by the other driver crash apps (RenderThread SIGSEGV)
+grep -q " /data " /proc/mounts || mount /data 2>/dev/null
+if grep -q " /data " /proc/mounts && [ -d /data/user_de/0 ]; then
+	n=0
+	for c in /data/user_de/*/*/cache/com.android.*.shaders_cache /data/user/*/*/cache/com.android.*.shaders_cache \
+	         /data/user_de/*/*/code_cache/com.android.*.shaders_cache /data/user/*/*/code_cache/com.android.*.shaders_cache; do
+		[ -f "$c" ] && rm -f "$c" && n=$((n + 1))
+	done
+	ui_print "Deleted $n shader caches"
+else
+	ui_print "Warning: /data is not available; shader caches were not deleted."
+	ui_print "If apps crash, clear their cache or flash this zip again with /data decrypted."
+fi
+progress 1.0
+cleanup
+ui_print " "
+ui_print "Done (slot $S). Reboot."
+exit 0

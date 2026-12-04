@@ -10,8 +10,9 @@ It was made for the **INOI A75**, but the idea works for other MT6789 phones too
 | OpenGL ES | 3.2, Mali **r32p1** | 3.2, Mali **r54p1-12eac0** |
 | Vulkan | 1.1 | **1.3.303** (147 device extensions) |
 
-> **Status:** boots and runs on the INOI A75 (slot B test, 6.18 kernel). Games, camera,
-> video and long-term use are still being tested. Use at your own risk.
+> **Status:** boots and runs on the INOI A75 (slot B test, 6.18 kernel); install, uninstall and
+> reinstall with the zips tested. Games, camera, video and long-term use are still being
+> tested. Use at your own risk.
 
 ---
 
@@ -24,14 +25,16 @@ A Mali GPU driver has **two halves** that must match:
    OpenGL ES and Vulkan.
 
 This repo only replaces the **userspace half**. You need a kernel whose `mali_kbase` is
-**r54p1 (UK 11.46)**. Check yours on the phone:
+**r54p1 (UK 11.46)**. Check yours on the phone (needs root; on a `user` build without root the
+file is not readable, but the installer zip below checks it for you and stops if it does not
+match):
 
 ```sh
-adb shell 'cat /sys/module/mali_kbase*/version'
+adb shell su -c 'cat /sys/module/mali_kbase*/version'
 # r54p1-12eac0 (UK version 11.46)
 ```
 
-If it shows another version (or nothing), **stop here**. The stock MT6789 kernels (4.19/5.10) ship r32p1 or
+If it shows another version, **stop here**. The stock MT6789 kernels (4.19/5.10) ship r32p1 or
 r38p1, and this driver will not work with them: the phone will hang at the boot logo.
 The INOI A75 kernels at
 [idabgsram/android_kernel_inoi_a75](https://github.com/idabgsram/android_kernel_inoi_a75)
@@ -43,8 +46,8 @@ Other requirements:
 - dm-verity off for the vendor partition (a `vbmeta` flashed with
   `--disable-verity --disable-verification`). Changing `/vendor` with verity on makes
   the phone fail to boot.
-- About 30 MB of free space in `/vendor` (the stock INOI A75 vendor has 0 bytes free, so the
-  partition has to be made bigger first).
+- About 90 MB of free space in `/vendor` (the stock INOI A75 vendor has 2 MB free). The
+  installer zip makes the partition bigger by itself when there is free space in `super`.
 
 ---
 
@@ -86,10 +89,12 @@ files keep their size and layout.
 android_vendor_mali_mt6789/
 ├── common/
 │   ├── patch_needed.py      edits DT_NEEDED entries of a library in place
-│   └── depcheck.py          checks, on your PC, that every symbol will be found on the phone
+│   ├── depcheck.py          checks, on your PC, that every symbol will be found on the phone
+│   └── zip/update-binary    the TWRP installer (shell script)
 └── r54p1/
     ├── donor.txt            the Samsung files: where they are, sha256 before and after patching
     ├── extract.sh           firmware -> the three patched Samsung libraries
+    ├── mkzip.sh             builds the install and uninstall zips
     └── libmali_vendor/      source of the helper library, build.sh
 ```
 
@@ -177,19 +182,33 @@ python3 common/depcheck.py --abi lib64 \
 Run it again with `--abi lib`. Every line must say `none`. For the INOI A75 stock vendor it
 does.
 
-### 7. Install
+### 7. Build the zips and install
 
-An installer zip for TWRP is being worked on. Until then, the files go into `/vendor` by
-hand (or with your own tooling):
+```sh
+./r54p1/mkzip.sh out/samsung r54p1/libmali_vendor/out out/zips
+# out/zips/mali-r54p1-mt6789-install-DATE.zip
+# out/zips/mali-r54p1-mt6789-uninstall-DATE.zip
+```
 
-1. Make the `vendor` partition about 128 MB bigger (dynamic partition resize + `resize2fs`).
-2. Copy the files from the table above into `/vendor` (Samsung files from `out/samsung/`,
-   `libmali_vendor.so` from the build), and set owner, mode and SELinux label.
-3. Delete the old shader caches, they were made by the old driver and can crash apps:
-   ```sh
-   rm -f /data/user_de/*/*/cache/com.android.*.shaders_cache /data/user/*/*/cache/com.android.*.shaders_cache
-   ```
-4. Reboot.
+The zips contain the Samsung files: do not commit them or post them publicly.
+
+Then, in TWRP:
+
+1. Boot TWRP **on the slot you want to change** (the zip always works on the slot recovery
+   runs on, `_a` or `_b`). In **Mount**, untick Vendor.
+2. Flash `mali-r54p1-mt6789-install-DATE.zip` (Install, or `adb sideload`).
+3. Reboot.
+
+What the zip does, in this order (nothing is written until all checks passed):
+
+- checks the phone (MT6789), the vendor (Android 12, VNDK 31), the kernel's `mali_kbase`
+  version, that dm-verity is off for this slot, and the sha256 of its own files;
+- if `/vendor` is too full, makes the partition 128 MB bigger. With one extent and free space
+  after it, it changes the size in the dynamic partition (LP) metadata itself and writes
+  through a loop device; otherwise it uses `lptools resize`. Then `resize2fs`;
+- copies the original `libGLES_mali.so` and `libgpud.so` to `/vendor/etc/mali_backup/`;
+- installs the four files with owner, mode and SELinux label, reads them back;
+- deletes the GPU shader caches in `/data` (old caches crash apps with the new driver).
 
 ### 8. Check that it works
 
@@ -219,11 +238,15 @@ adb logcat -d | grep -E 'cannot locate symbol|load_driver|CANNOT LINK'
   `mali_kbase` really is r54p1 (see "Read this first").
 
 **Apps crash after the update** (`SIGSEGV` in `libGLES_mali.so` or `RenderThread`): delete the
-shader caches (step 7.3) and reboot.
+shader caches and reboot:
 
-**Going back:** put the original `libGLES_mali.so` and `libgpud.so` back (keep a copy before
-you start!) and delete `libmali_vendor.so` and `libmtk_mali_user.so`, then clear the shader
-caches again.
+```sh
+rm -f /data/user_de/*/*/cache/com.android.*.shaders_cache /data/user/*/*/cache/com.android.*.shaders_cache
+```
+
+**Going back:** flash `mali-r54p1-mt6789-uninstall-DATE.zip` in TWRP (same slot). It puts the
+originals from `/vendor/etc/mali_backup/` back, removes the added files and clears the shader
+caches. The partition stays at its bigger size; that is harmless.
 
 ---
 
